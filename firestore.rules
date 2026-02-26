@@ -1,0 +1,93 @@
+// firestore.rules
+// Firestore Security Rules — MediContract Pro
+// Deploy with: firebase deploy --only firestore:rules
+//
+// These rules enforce RBAC at the DATABASE level, not just the API level.
+// Even if someone bypasses the Express API, they cannot read/write
+// unauthorized data directly from Firestore.
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Helper Functions ──────────────────────────────────────────────────
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function getUserRole() {
+      // Role is stored as a custom claim on the Firebase Auth token
+      return request.auth.token.role;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && getUserRole() == 'admin';
+    }
+
+    function isManager() {
+      return isAuthenticated() && (getUserRole() == 'manager' || getUserRole() == 'admin');
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function isValidContractStatus() {
+      return request.resource.data.status in ['draft', 'pending', 'review', 'active', 'expired'];
+    }
+
+    function isValidRole() {
+      return request.resource.data.role in ['admin', 'manager'];
+    }
+
+    // ── Contracts Collection ──────────────────────────────────────────────
+    match /contracts/{contractId} {
+      // Both roles can read contracts
+      allow read: if isManager();
+
+      // Both roles can create contracts (creates as draft)
+      allow create: if isManager()
+                    && isValidContractStatus()
+                    && request.resource.data.createdBy == request.auth.uid;
+
+      // Managers can edit their own draft/pending contracts; admins can edit any
+      allow update: if isAdmin()
+                    || (isManager()
+                        && resource.data.createdBy == request.auth.uid
+                        && resource.data.status in ['draft', 'pending']);
+
+      // Only admins can delete contracts
+      allow delete: if isAdmin();
+    }
+
+    // ── Users Collection ──────────────────────────────────────────────────
+    match /users/{userId} {
+      // Users can read their own profile; admins can read any
+      allow read: if isOwner(userId) || isAdmin();
+
+      // Only admins can write user records
+      allow write: if isAdmin();
+    }
+
+    // ── Audit Log Collection ──────────────────────────────────────────────
+    match /auditLog/{logId} {
+      // Only admins can read audit logs
+      allow read: if isAdmin();
+
+      // Only the server (via Admin SDK, which bypasses rules) can write audit logs
+      // Clients should NEVER write directly to auditLog
+      allow write: if false;
+    }
+
+    // ── Analytics Collection ──────────────────────────────────────────────
+    match /analytics/{docId} {
+      allow read: if isManager();
+      allow write: if false; // Written by Cloud Functions only
+    }
+
+    // ── Catch-all: deny everything else ──────────────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
